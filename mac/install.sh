@@ -278,6 +278,36 @@ if ! grep -q 'HOMEGUARD_BIN_PATH' "$SHELL_RC" 2>/dev/null; then
     } >> "$SHELL_RC"
 fi
 
+# --------------------------------------------------
+# Configure PATH for zsh and bash
+# --------------------------------------------------
+
+BIN_DIR="$HOME/.local/bin"
+PATH_LINE='export PATH="$HOME/.local/bin:$PATH"'
+
+add_path_to_profile() {
+    local profile="$1"
+
+    touch "$profile"
+
+    if ! grep -Fq "$PATH_LINE" "$profile"; then
+        echo "" >> "$profile"
+        echo "# HomeGuard command-line tools" >> "$profile"
+        echo "$PATH_LINE" >> "$profile"
+        echo "Added ~/.local/bin to $profile"
+    fi
+}
+
+add_path_to_profile "$HOME/.zshrc"
+add_path_to_profile "$HOME/.bash_profile"
+
+# Make the command available immediately in the current installer session
+export PATH="$BIN_DIR:$PATH"
+
+echo ""
+echo "PATH configured successfully."
+echo "HomeGuard command: $(command -v homeguard)"
+
 echo
 echo "=================================================="
 echo " INSTALLATION COMPLETED"
