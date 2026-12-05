@@ -5,6 +5,7 @@ set -Eeuo pipefail
 
 # ==========================================================
 # HOMEGUARD - ANDROID PRODUCTION INSTALLER
+# Clean reinstall; preserve local agent identity
 # ==========================================================
 
 APP_NAME="HomeGuard Monitoring Agent"
@@ -12,10 +13,8 @@ REPO_URL="https://github.com/kriyansh-graphics/Monitoring_Agent.git"
 BRANCH="master"
 
 APP_DIR="$HOME/homeguard-monitoring-agent"
-BIN_DIR="$PREFIX/bin"
-COMMAND_FILE="$BIN_DIR/homeguard"
 
-API_URL="https://hdrxqsbkjfnoruwevwkk.supabase.co/functions/v1/monitoring-agent"
+PROCESS_PATTERN='[n]ode .*dist/homeguard-agent\.js'
 
 echo
 echo "=========================================================="
@@ -31,6 +30,9 @@ if [ -z "${PREFIX:-}" ] || [ ! -x "$PREFIX/bin/pkg" ]; then
     echo "ERROR: Run this installer inside Termux."
     exit 1
 fi
+
+BIN_DIR="$PREFIX/bin"
+COMMAND_FILE="$BIN_DIR/homeguard"
 
 # ----------------------------------------------------------
 # 2. Check required commands
@@ -50,7 +52,7 @@ check_command() {
     fi
 }
 
-echo "[1/6] Checking dependencies..."
+echo "[1/7] Checking dependencies..."
 
 check_command git git
 check_command node nodejs-lts
@@ -58,11 +60,11 @@ check_command npm nodejs-lts
 check_command pgrep procps
 check_command pkill procps
 
-# curl is deliberately optional.
+# curl is optional; Git performs the download.
 if command -v curl >/dev/null 2>&1 && curl --version >/dev/null 2>&1; then
     echo "[OK] curl (optional)"
 else
-    echo "[INFO] curl not required by this installer."
+    echo "[INFO] curl is not required."
 fi
 
 if [ "${#MISSING_PACKAGES[@]}" -gt 0 ]; then
@@ -78,7 +80,7 @@ fi
 # ----------------------------------------------------------
 
 echo
-echo "[2/6] Checking Node.js..."
+echo "[2/7] Checking Node.js..."
 
 NODE_VERSION="$(node -p 'process.versions.node')"
 NODE_MAJOR="$(echo "$NODE_VERSION" | cut -d. -f1)"
@@ -92,65 +94,88 @@ if (( NODE_MAJOR < 20 || (NODE_MAJOR == 20 && NODE_MINOR < 6) )); then
 fi
 
 # ----------------------------------------------------------
-# 4. Clone or update minimal production files
+# 4. Check running agent before clean reinstall
 # ----------------------------------------------------------
 
 echo
-echo "[3/6] Downloading HomeGuard production package..."
+echo "[3/7] Checking existing HomeGuard installation..."
 
-if [ -d "$APP_DIR/.git" ]; then
-    echo "Existing installation found."
-
-    if pgrep -f '[n]ode --env-file=.env dist/homeguard-agent.js' >/dev/null 2>&1; then
-        echo "ERROR: HomeGuard is running. Stop it before updating."
-        exit 1
-    fi
-
-    cd "$APP_DIR"
-
-    git sparse-checkout init --cone
-
-    git sparse-checkout set dist package.json package-lock.json .env
-
-    git fetch --depth=1 origin "$BRANCH"
-
-    git reset --hard "origin/$BRANCH"
-
-else
-    if [ -e "$APP_DIR" ]; then
-        echo "ERROR: $APP_DIR exists but is not a Git repository."
-        echo "Inspect the directory before proceeding."
-        exit 1
-    fi
-
-    git clone \
-        --depth 1 \
-        --filter=blob:none \
-        --sparse \
-        --branch "$BRANCH" \
-        --single-branch \
-        "$REPO_URL" "$APP_DIR"
-
-    cd "$APP_DIR"
-
-    git sparse-checkout set dist package.json package-lock.json
+if pgrep -f "$PROCESS_PATTERN" >/dev/null 2>&1; then
+    echo
+    echo "ERROR: HomeGuard is currently running."
+    echo
+    echo "Please stop it first using:"
+    echo "  homeguard stop"
+    echo
+    echo "Then run this installer again."
+    exit 1
 fi
 
 # ----------------------------------------------------------
-# 5. Verify production package and install dependencies
+# 5. Clean previous installation
 # ----------------------------------------------------------
 
 echo
-echo "[4/6] Verifying production package..."
+echo "[4/7] Removing previous application installation..."
+
+if [ -d "$APP_DIR" ]; then
+    rm -rf "$APP_DIR"
+    echo "Previous application directory removed."
+else
+    echo "No previous application directory found."
+fi
+
+if [ -f "$COMMAND_FILE" ]; then
+    rm -f "$COMMAND_FILE"
+    echo "Previous HomeGuard launcher removed."
+fi
+
+# Preserve local identity.
+IDENTITY_FILE="$HOME/.homeguard/agent-identity.json"
+
+if [ -f "$IDENTITY_FILE" ]; then
+    echo "Existing agent identity preserved."
+else
+    echo "No previous agent identity found. Pairing may be required."
+fi
+
+# ----------------------------------------------------------
+# 6. Download production package from GitHub
+# ----------------------------------------------------------
+
+echo
+echo "[5/7] Downloading latest HomeGuard production package..."
+
+git clone \
+    --depth 1 \
+    --filter=blob:none \
+    --sparse \
+    --branch "$BRANCH" \
+    --single-branch \
+    "$REPO_URL" "$APP_DIR"
+
+cd "$APP_DIR"
+
+git sparse-checkout set \
+    dist \
+    package.json \
+    package-lock.json \
+    .env
+
+# ----------------------------------------------------------
+# 7. Verify package and install dependencies
+# ----------------------------------------------------------
+
+echo
+echo "[6/7] Verifying production package..."
 
 if [ ! -f "$APP_DIR/dist/homeguard-agent.js" ]; then
     echo "ERROR: Production bundle is missing."
-    echo "Build and commit dist/ on the development machine first."
     exit 1
 fi
 
 if [ ! -f "$APP_DIR/dist/tp_link_router.cjs" ]; then
-    echo "ERROR: TP-Link adapter is missing from production bundle."
+    echo "ERROR: TP-Link adapter is missing."
     exit 1
 fi
 
@@ -159,44 +184,40 @@ if [ ! -f "$APP_DIR/package.json" ] || [ ! -f "$APP_DIR/package-lock.json" ]; th
     exit 1
 fi
 
+if [ ! -f "$APP_DIR/.env" ]; then
+    echo "ERROR: .env was not downloaded from GitHub."
+    exit 1
+fi
+
+if ! grep -Eq '^AGENT_API_URL=.+$' "$APP_DIR/.env"; then
+    echo "ERROR: AGENT_API_URL is missing from .env."
+    exit 1
+fi
+
+chmod 600 "$APP_DIR/.env"
+
+echo "Production bundle: Available"
+echo "TP-Link adapter: Available"
+echo "GitHub .env: Available"
+
 echo
 echo "Installing production dependencies..."
 
-cd "$APP_DIR"
 npm ci --omit=dev
 
 # ----------------------------------------------------------
-# 6. Configure environment
+# 8. Preserve local identity directory
 # ----------------------------------------------------------
-
-echo
-echo "[5/6] Configuring HomeGuard..."
 
 mkdir -p "$HOME/.homeguard"
 chmod 700 "$HOME/.homeguard"
 
-if [ ! -f "$APP_DIR/.env" ]; then
-    cat > "$APP_DIR/.env" <<EOF
-AGENT_API_URL=$API_URL
-SCAN_INTERVAL_MS=60000
-HEARTBEAT_INTERVAL_MS=120000
-CONFIG_REFRESH_INTERVAL_MS=300000
-LOG_LEVEL=INFO
-VIRTUAL_ROUTER_STATE=./dist/simulator/virtual-router-state.json
-EOF
-
-    chmod 600 "$APP_DIR/.env"
-    echo "Created .env."
-else
-    echo "Existing .env preserved."
-fi
-
 # ----------------------------------------------------------
-# 7. Create HomeGuard command
+# 9. Create HomeGuard command
 # ----------------------------------------------------------
 
 echo
-echo "[6/6] Creating HomeGuard command..."
+echo "[7/7] Creating HomeGuard command..."
 
 mkdir -p "$BIN_DIR"
 
@@ -206,7 +227,7 @@ cat > "$COMMAND_FILE" <<'EOF'
 set -Eeuo pipefail
 
 APP_DIR="$HOME/homeguard-monitoring-agent"
-PROCESS_PATTERN='[n]ode --env-file=.env dist/homeguard-agent.js'
+PROCESS_PATTERN='[n]ode .*dist/homeguard-agent\.js'
 
 is_running() {
     pgrep -f "$PROCESS_PATTERN" >/dev/null 2>&1
@@ -215,6 +236,16 @@ is_running() {
 case "${1:-start}" in
 
     start)
+        if [ ! -f "$APP_DIR/dist/homeguard-agent.js" ]; then
+            echo "ERROR: HomeGuard application is not installed."
+            exit 1
+        fi
+
+        if [ ! -f "$APP_DIR/.env" ]; then
+            echo "ERROR: .env is missing."
+            exit 1
+        fi
+
         if is_running; then
             echo "HomeGuard is already running."
             exit 0
@@ -226,7 +257,8 @@ case "${1:-start}" in
         echo "Router password will be requested at runtime."
         echo
 
-        exec node --env-file=.env dist/homeguard-agent.js
+        exec node --env-file="$APP_DIR/.env" \
+            "$APP_DIR/dist/homeguard-agent.js"
         ;;
 
     stop)
@@ -252,10 +284,29 @@ case "${1:-start}" in
             exit 1
         fi
 
+        if [ ! -d "$APP_DIR/.git" ]; then
+            echo "ERROR: HomeGuard installation not found."
+            exit 1
+        fi
+
         cd "$APP_DIR"
+
+        git sparse-checkout set \
+            dist \
+            package.json \
+            package-lock.json \
+            .env
 
         git fetch --depth=1 origin master
         git reset --hard origin/master
+
+        if [ ! -f "$APP_DIR/.env" ] ||
+           [ ! -f "$APP_DIR/dist/homeguard-agent.js" ]; then
+            echo "ERROR: Updated package is incomplete."
+            exit 1
+        fi
+
+        chmod 600 "$APP_DIR/.env"
 
         npm ci --omit=dev
 
@@ -283,11 +334,13 @@ chmod 700 "$COMMAND_FILE"
 
 echo
 echo "=========================================================="
-echo " INSTALLATION COMPLETED"
+echo " INSTALLATION COMPLETED SUCCESSFULLY"
 echo "=========================================================="
 echo
 echo "Application: $APP_DIR"
-echo "Command:     homeguard"
+echo "Configuration: $APP_DIR/.env"
+echo "Identity: $HOME/.homeguard/agent-identity.json"
+echo "Command: homeguard"
 echo
 echo "Commands:"
 echo "  homeguard start"
@@ -295,6 +348,8 @@ echo "  homeguard status"
 echo "  homeguard stop"
 echo "  homeguard update"
 echo
-echo "The original monitoring source is not downloaded."
+echo "Production bundle is used."
+echo "Original src/ directory is not downloaded."
+echo "Local agent identity is preserved."
 echo "Router password remains runtime-only."
 echo
