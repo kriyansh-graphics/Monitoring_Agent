@@ -110,7 +110,7 @@ if [ -d "$APP_DIR/.git" ]; then
 
     git sparse-checkout init --cone
 
-    git sparse-checkout set dist package.json package-lock.json
+    git sparse-checkout set dist package.json package-lock.json .env
 
     git fetch --depth=1 origin "$BRANCH"
 
