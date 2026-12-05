@@ -22,6 +22,7 @@ export class AgentApiService {
     catch (e) { if (e.permanent) { await this.identityStore.clear(); this.credential=null; return false; } throw e; }
   }
   async getConfiguration() { return this.call('configuration'); }
+  async getRuntimeSnapshot() { return this.call('runtime_snapshot'); }
   async heartbeat(status) { return this.call('heartbeat',{status}); }
   async getRegisteredDevices() { return this.call('registered_devices'); }
   async getUsageReport() { return this.call('usage_report'); }

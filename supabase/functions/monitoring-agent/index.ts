@@ -82,8 +82,8 @@ function zonedDateTimeToUtc(date: string, time: string, timeZone: string) {
   return guess
 }
 
-async function usageReport(cred: any) {
-  const cfg = await configuration(cred)
+async function usageReport(cred: any, suppliedConfig: any = null) {
+  const cfg = suppliedConfig || await configuration(cred)
   const timezone = 'Asia/Kolkata'
   const now = new Date()
   const local = localDateParts(now, timezone)
@@ -122,6 +122,26 @@ async function usageReport(cred: any) {
   }
 }
 
+
+async function runtimeSnapshot(cred: any) {
+  const cfg = await configuration(cred)
+  const report = await usageReport(cred, cfg)
+
+  const { data: openSessions, error: oe } = await supabase
+    .from('activity_data')
+    .select('id,device_id,pool_id,router_id,mapping_id,monitoring_node_id,mac_address,normalized_mac,on_time,off_time,duration')
+    .eq('monitoring_node_id', cred.monitoring_node_id)
+    .is('off_time', null)
+  if (oe) throw oe
+
+  return {
+    ...cfg,
+    devices: report.devices || [],
+    openSessions: openSessions || [],
+    usageReport: report
+  }
+}
+
 Deno.serve(async req => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: cors })
   try {
@@ -145,6 +165,7 @@ Deno.serve(async req => {
     const cred = await currentCredential(req)
     if (action === 'authenticate') return json({ ok: true, data: { authenticated: true } })
     if (action === 'configuration') return json({ ok: true, data: await configuration(cred) })
+    if (action === 'runtime_snapshot') return json({ ok: true, data: await runtimeSnapshot(cred) })
     if (action === 'usage_report') return json({ ok: true, data: await usageReport(cred) })
     if (action === 'heartbeat') {
       const status = ['ONLINE','DEGRADED','OFFLINE','ERROR'].includes(String(body.status)) ? String(body.status) : 'ONLINE'

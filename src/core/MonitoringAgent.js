@@ -14,7 +14,6 @@ export class MonitoringAgent {
     if (!identity?.credential) { const { askAgentCode } = await import('../utils/consoleInput.js'); const code = await askAgentCode(); const paired = await this.api.pair(code); identity = { credential: paired.credential, monitoringNodeId: paired.node.id }; Logger.success('Agent paired', { monitoringNodeId: paired.node.id }); }
     else { try { await this.api.authenticate(); Logger.success('Existing agent identity authenticated'); } catch (e) { if (e.permanent) { await this.identityStore.clear(); this.api.credential = null; const { askAgentCode } = await import('../utils/consoleInput.js'); const code = await askAgentCode(); await this.api.pair(code); } else throw e; } }
     await this.loadRuntimeConfiguration();
-    await this.db.initializeRuntimeState();
     this.lastConfigRefreshAt = Date.now();
     await this.initializeRouter();
     await this.heartbeat.start();
@@ -22,10 +21,19 @@ export class MonitoringAgent {
     this.scheduler.start(); this.running = true; Logger.success('Monitoring started');
   }
   async loadRuntimeConfiguration() {
-    const cfg = await this.db.getConfiguration(); 
-    this.node = cfg.node; this.mapping = cfg.mapping; this.routerConfig = cfg.router; this.pool = cfg.pool;
-    if (!this.node || !this.mapping || !this.routerConfig || !this.pool) throw new Error('Backend returned incomplete monitoring configuration');
-    Logger.success('Dynamic configuration loaded', { nodeId: this.node.id, mappingId: this.mapping.id, poolId: this.mapping.pool_id, routerId: this.mapping.router_id, routerType: this.routerConfig.router_type, controlKey: this.mapping.control_key, weekdayPolicy: `${this.pool.weekday_method}/${this.pool.weekday_limit} min`, weekendPolicy: `${this.pool.weekend_method}/${this.pool.weekend_limit} min` });
+    const cfg = await this.db.refreshRuntimeSnapshot();
+    this.node = cfg.node;
+    this.mapping = cfg.mapping;
+    this.routerConfig = cfg.router;
+    this.pool = cfg.pool;
+    Logger.success('Initial runtime snapshot loaded', {
+      node: this.node.name || this.node.id,
+      mappingId: this.mapping.id,
+      pool: this.pool.name,
+      router: this.routerConfig.name || this.routerConfig.router_type,
+      registeredDevices: cfg.counts.registeredDevices,
+      openSessions: cfg.counts.openSessions
+    });
   }
   async initializeRouter() {
     if (this.router) { try { await this.router.dispose(); } catch { } this.router = null; }
@@ -48,39 +56,22 @@ export class MonitoringAgent {
     }
     try {
       const devices = await this.router.scanConnectedDevices();
-
-      console.log('\n========== ROUTER CONNECTED DEVICES ==========');
-      console.log(`Total devices returned by router: ${devices.length}`);
-
-      devices.forEach((device, index) => {
-        const mac =
-          device.mac ??
-          device.macAddress ??
-          device.mac_address ??
-          device.MAC ??
-          'MAC NOT FOUND';
-
-        console.log(
-          `[${index + 1}] MAC: ${mac}` +
-          ` | IP: ${device.ip ?? device.ipAddress ?? 'N/A'}` +
-          ` | Hostname: ${device.hostname ?? device.name ?? 'N/A'}`
-        );
-      });
-
-      console.log('==============================================\n');
-
-      // console.log('\n========== REGISTERED DEVICES ==========');
-
-      // registeredDevices.forEach((device, index) => {
-      //   console.log(
-      //     `[${index + 1}] Name: ${device.name ?? 'N/A'}` +
-      //     ` | MAC: ${device.mac_address ?? device.normalized_mac ?? device.identifier ?? 'N/A'}`
-      //   );
-      // });
-
-      // console.log('=========================================\n');
-
       if (!Array.isArray(devices)) throw new Error('Router returned invalid scan result');
+
+      Logger.info('Router scan result', { connectedClients: devices.length });
+      if (devices.length) {
+        console.log('ROUTER CLIENTS');
+        console.log(' #  MAC ADDRESS         IP ADDRESS       HOSTNAME');
+        console.log('--------------------------------------------------------------');
+        devices.forEach((device, index) => {
+          const mac = device.mac ?? device.macAddress ?? device.mac_address ?? device.MAC ?? 'MAC NOT FOUND';
+          const ip = device.ip ?? device.ipAddress ?? 'N/A';
+          const hostname = device.hostname ?? device.name ?? 'N/A';
+          console.log(`${String(index + 1).padStart(2)}  ${String(mac).padEnd(19)} ${String(ip).padEnd(16)} ${hostname}`);
+        });
+        console.log('--------------------------------------------------------------\n');
+      }
+
       const result = await this.db.reconcileSessions({ config: { node: this.node, mapping: this.mapping, pool: this.pool }, devices });
       const { usageSummary, ...diagnostics } = result;
       Logger.info('Scan reconciliation summary', diagnostics);
@@ -113,15 +104,53 @@ export class MonitoringAgent {
   }
 
   async refreshRuntimeConfiguration() {
-    const next = await this.db.getConfiguration();
+    // The snapshot refreshes config AND the in-memory device/session/usage
+    // state. It is committed only after the complete backend response validates.
+    const next = await this.db.refreshRuntimeSnapshot();
     const oldRouter = this.routerConfig || {};
     const newRouter = next.router || {};
-    const routerChanged = String(oldRouter.id || '') !== String(newRouter.id || '') || String(oldRouter.router_type || '') !== String(newRouter.router_type || '') || String(oldRouter.ip_address || '') !== String(newRouter.ip_address || '') || String(oldRouter.port || '') !== String(newRouter.port || '');
-    const mappingChanged = String(this.mapping?.id || '') !== String(next.mapping?.id || '') || String(this.mapping?.pool_id || '') !== String(next.mapping?.pool_id || '') || String(this.mapping?.control_key || '') !== String(next.mapping?.control_key || '');
-    this.node = next.node; this.mapping = next.mapping; this.routerConfig = newRouter; this.pool = next.pool;
-    if (routerChanged) { Logger.info('Router configuration changed; reinitializing router', { routerId: newRouter.id, routerType: newRouter.router_type, ip: newRouter.ip_address }); await this.initializeRouter(); }
-    else if (mappingChanged) { Logger.info('Monitoring mapping changed; applying new pool/control configuration', { mappingId: next.mapping?.id, poolId: next.mapping?.pool_id, controlKey: next.mapping?.control_key }); await this.db.initializeRuntimeState(); }
-  }
+    const routerChanged =
+      String(oldRouter.id || '') !== String(newRouter.id || '') ||
+      String(oldRouter.router_type || '') !== String(newRouter.router_type || '') ||
+      String(oldRouter.ip_address || '') !== String(newRouter.ip_address || '') ||
+      String(oldRouter.port || '') !== String(newRouter.port || '');
+    const mappingChanged =
+      String(this.mapping?.id || '') !== String(next.mapping?.id || '') ||
+      String(this.mapping?.pool_id || '') !== String(next.mapping?.pool_id || '') ||
+      String(this.mapping?.control_key || '') !== String(next.mapping?.control_key || '');
+    const poolPolicyChanged =
+      String(this.pool?.weekday_method || '') !== String(next.pool?.weekday_method || '') ||
+      Number(this.pool?.weekday_limit || 0) !== Number(next.pool?.weekday_limit || 0) ||
+      String(this.pool?.weekend_method || '') !== String(next.pool?.weekend_method || '') ||
+      Number(this.pool?.weekend_limit || 0) !== Number(next.pool?.weekend_limit || 0);
 
+    this.node = next.node;
+    this.mapping = next.mapping;
+    this.routerConfig = newRouter;
+    this.pool = next.pool;
+
+    Logger.info('Runtime configuration synchronized', {
+      registeredDevices: next.counts.registeredDevices,
+      openSessions: next.counts.openSessions,
+      mappingChanged,
+      poolPolicyChanged,
+      routerChanged
+    });
+
+    if (mappingChanged && !routerChanged) {
+      Logger.info('Monitoring mapping changed; new pool/control settings will be used on this scan', {
+        mappingId: next.mapping.id,
+        poolId: next.mapping.pool_id,
+        controlKey: next.mapping.control_key
+      });
+    }
+    if (routerChanged) {
+      Logger.warn('Router connection settings changed; reinitializing router connection', {
+        router: newRouter.name || newRouter.router_type,
+        routerId: newRouter.id
+      });
+      await this.initializeRouter();
+    }
+  }
   async shutdown(signal = 'shutdown') { if (!this.running && !this.scheduler.running) return; this.running = false; this.scheduler.stop(); this.heartbeat.stop(); Logger.warn(`Received ${signal}; shutting down`); try { await this.router?.dispose(); } catch (e) { Logger.warn('Router dispose failed', { message: e.message }); } try { await this.db.heartbeat('OFFLINE'); } catch (e) { Logger.warn('Could not mark monitoring node offline', { message: e.message }); } Logger.success('Monitoring agent stopped'); }
 }

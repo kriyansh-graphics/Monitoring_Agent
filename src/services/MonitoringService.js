@@ -12,6 +12,8 @@ export class MonitoringService {
     this.usageTimezone = 'Asia/Kolkata';
     this.completedUsageByDevice = new Map();
     this.poolPolicy = null;
+    this.currentPoolId = null;
+    this.runtimeInitialized = false;
   }
 
   async getConfiguration() {
@@ -22,23 +24,41 @@ export class MonitoringService {
     return this.api.heartbeat(status);
   }
 
-  async initializeRuntimeState() {
-    const registered = await this.api.getRegisteredDevices();
-    this.registeredDevices = registered.devices || [];
+  async refreshRuntimeSnapshot() {
+    // One authenticated Edge Function request supplies a consistent snapshot
+    // of configuration, active devices, open sessions and today's usage.
+    const snapshot = await this.api.getRuntimeSnapshot();
+    if (!snapshot?.node || !snapshot?.mapping || !snapshot?.router || !snapshot?.pool) {
+      throw new Error('Backend returned an incomplete runtime snapshot');
+    }
+    if (!Array.isArray(snapshot.devices) || !Array.isArray(snapshot.openSessions) || !snapshot.usageReport) {
+      throw new Error('Backend returned an incomplete runtime data snapshot');
+    }
 
-    const open = await this.api.getOpenSessions();
+    this.registeredDevices = snapshot.devices;
     this.openSessions = new Map(
-      (open.sessions || []).map(session => [session.device_id, session])
+      snapshot.openSessions.map(session => [session.device_id, session])
     );
-
-    const report = await this.api.getUsageReport();
-    this.loadUsageReport(report);
+    this.currentPoolId = snapshot.mapping.pool_id;
+    this.loadUsageReport(snapshot.usageReport);
+    this.runtimeInitialized = true;
 
     return {
-      registered: this.registeredDevices.length,
-      openSessions: this.openSessions.size,
-      usageDate: this.usageDate
+      node: snapshot.node,
+      mapping: snapshot.mapping,
+      router: snapshot.router,
+      pool: snapshot.pool,
+      counts: {
+        registeredDevices: this.registeredDevices.length,
+        openSessions: this.openSessions.size,
+        usageDate: this.usageDate
+      }
     };
+  }
+
+  // Retained for compatibility with callers outside MonitoringAgent.
+  async initializeRuntimeState() {
+    return this.refreshRuntimeSnapshot();
   }
 
   loadUsageReport(report) {
@@ -95,7 +115,7 @@ export class MonitoringService {
 
     const closed = await this.api.closeSession(id);
 
-    if (session && this.localDateFor(session.on_time) === this.usageDate) {
+    if (session && String(session.pool_id || '') === String(this.currentPoolId || '') && this.localDateFor(session.on_time) === this.usageDate) {
       const duration = Math.max(
         0,
         (new Date(closed.off_time || new Date().toISOString()).getTime() -
@@ -158,8 +178,8 @@ export class MonitoringService {
 
     const weekend = day === 'Sat' || day === 'Sun';
     const method = String(
-      weekend ? config.pool?.weekend_method : config.pool?.weekday_method
-    ).toUpperCase() || 'SUM';
+      (weekend ? config.pool?.weekend_method : config.pool?.weekday_method) || 'SUM'
+    ).toUpperCase();
 
     const limit = Number(
       weekend ? config.pool?.weekend_limit : config.pool?.weekday_limit
@@ -178,9 +198,11 @@ export class MonitoringService {
       0
     );
 
-    const poolUsage = method === 'MAX'
-      ? Math.max(0, ...devices.map(device => device.usageMinutes))
-      : totalDeviceUsage;
+    const usageValues = devices.map(device => device.usageMinutes);
+    let poolUsage = totalDeviceUsage;
+    if (method === 'MAX') poolUsage = usageValues.length ? Math.max(...usageValues) : 0;
+    else if (method === 'MIN') poolUsage = usageValues.length ? Math.min(...usageValues) : 0;
+    else if (method === 'AVG') poolUsage = usageValues.length ? totalDeviceUsage / usageValues.length : 0;
 
     return {
       usageDate: this.usageDate,
@@ -198,7 +220,7 @@ export class MonitoringService {
   }
 
   async reconcileSessions({ config, devices }) {
-    if (!this.registeredDevices.length) {
+    if (!this.runtimeInitialized) {
       await this.initializeRuntimeState();
     }
 
@@ -245,15 +267,25 @@ export class MonitoringService {
       }
     }
 
+    const activeDeviceIds = new Set(this.registeredDevices.map(device => String(device.id)));
     for (const session of [...this.openSessions.values()]) {
       const mac = normalizeMac(session.normalized_mac || session.mac_address);
+      const stillRegistered = activeDeviceIds.has(String(session.device_id));
+      const belongsToCurrentPool = String(session.pool_id || '') === String(config.mapping.pool_id || '');
+      const belongsToCurrentMapping = String(session.mapping_id || '') === String(config.mapping.id || '');
 
-      if (!present.has(mac)) {
+      let closeReason = null;
+      if (!stillRegistered) closeReason = 'device is no longer active in the assigned pool';
+      else if (!belongsToCurrentPool || !belongsToCurrentMapping) closeReason = 'session belongs to an old pool/router mapping';
+      else if (!present.has(mac)) closeReason = 'device absent from successful router scan';
+
+      if (closeReason) {
         await this.closeSession(session.id);
         closed++;
-        Logger.info('Session closed: device absent from successful scan', {
-          sessionId: session.id,
-          mac: session.mac_address
+        Logger.info('Session closed', {
+          device: session.device_name || session.device_id,
+          mac: session.mac_address,
+          reason: closeReason
         });
       }
     }
@@ -279,27 +311,38 @@ export class MonitoringService {
     };
   }
 
+  formatDuration(minutes) {
+    const total = Math.max(0, Math.floor(Number(minutes) || 0));
+    const hours = Math.floor(total / 60);
+    const mins = total % 60;
+    return `${String(hours).padStart(2, '0')}h ${String(mins).padStart(2, '0')}m`;
+  }
+
   printUsageSummary(summary) {
-    Logger.info('DEVICE USAGE / WIFI POLICY', {
+    Logger.section('CURRENT DEVICE AND POOL USAGE');
+    Logger.info('POOL SUMMARY', {
       pool: summary.poolName,
       date: summary.usageDate,
-      timezone: summary.timezone,
-      policy: `${summary.method} / ${summary.limitMinutes} min`,
-      consumed: `${Math.floor(summary.consumedMinutes)} min`,
-      remaining: `${Math.floor(summary.remainingMinutes)} min`,
+      policy: `${summary.method} / ${this.formatDuration(summary.limitMinutes)}`,
+      used: this.formatDuration(summary.consumedMinutes),
+      remaining: this.formatDuration(summary.remainingMinutes),
       status: summary.exhausted ? 'LIMIT REACHED' : 'WITHIN LIMIT'
     });
 
-    console.log('\n================ DEVICE-WISE USAGE ================');
-    for (const device of summary.devices) {
-      console.log(
-        `${device.name || 'Unnamed'} | ` +
-        `${device.identifier || 'N/A'} | ` +
-        `${device.active ? 'ACTIVE' : 'INACTIVE'} | ` +
-        `${Math.floor(device.usageMinutes)} min today`
-      );
+    if (!summary.devices.length) {
+      Logger.info('No active registered devices in this pool');
+      return;
     }
-    console.log('=====================================================\n');
+
+    console.log('DEVICE                    STATUS       USED          IDENTIFIER');
+    console.log('------------------------------------------------------------------');
+    for (const device of summary.devices) {
+      const name = String(device.name || 'Unnamed').slice(0, 24).padEnd(24);
+      const status = (device.active ? 'ONLINE' : 'OFFLINE').padEnd(12);
+      const used = this.formatDuration(device.usageMinutes).padEnd(13);
+      console.log(`${name} ${status} ${used} ${device.identifier || 'N/A'}`);
+    }
+    console.log('------------------------------------------------------------------');
   }
 
   static normalizeMac = normalizeMac;
