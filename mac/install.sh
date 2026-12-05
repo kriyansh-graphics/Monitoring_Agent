@@ -54,9 +54,12 @@ if command -v node >/dev/null 2>&1; then
     CURRENT_NODE="$(node -p 'process.versions.node')"
     CURRENT_MAJOR="${CURRENT_NODE%%.*}"
 
-    if (( CURRENT_MAJOR >= 20 )); then
+    CURRENT_MINOR="$(node -p 'Number(process.versions.node.split(".")[1])')"
+
+    if (( CURRENT_MAJOR > 20 || (CURRENT_MAJOR == 20 && CURRENT_MINOR >= 6) )); then
         NODE_CMD="$(command -v node)"
     fi
+
 fi
 
 if [[ -z "$NODE_CMD" ]]; then
