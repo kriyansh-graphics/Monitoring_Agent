@@ -107,13 +107,13 @@ export class MonitoringService {
     return session;
   }
 
-  async closeSession(id) {
+  async closeSession(id, offTime) {
     let session = null;
     for (const value of this.openSessions.values()) {
       if (value.id === id) { session = value; break; }
     }
 
-    const closed = await this.api.closeSession(id);
+    const closed = await this.api.closeSession(id, offTime);
 
     if (session && String(session.pool_id || '') === String(this.currentPoolId || '') && this.localDateFor(session.on_time) === this.usageDate) {
       const duration = Math.max(
@@ -133,6 +133,33 @@ export class MonitoringService {
     }
 
     return closed;
+  }
+
+  async recoverAbandonedSessions(previousLastSeen) {
+    const response = await this.api.getOpenSessions();
+    const sessions = Array.isArray(response?.sessions) ? response.sessions : [];
+    let closed = 0;
+
+    for (const session of sessions) {
+      const startedAt = new Date(session.on_time).getTime();
+      let endAt = previousLastSeen ? new Date(previousLastSeen).getTime() : startedAt;
+      if (!Number.isFinite(endAt) || !Number.isFinite(startedAt)) {
+        Logger.warn('Skipping abandoned session with invalid timestamp', { sessionId: session.id });
+        continue;
+      }
+      // Never create a negative duration. If last_seen predates the session,
+      // close at the session start (zero minutes).
+      endAt = Math.max(startedAt, endAt);
+      await this.api.closeSession(session.id, new Date(endAt).toISOString());
+      closed++;
+      Logger.info('Recovered abandoned session', {
+        sessionId: session.id,
+        deviceId: session.device_id,
+        offTime: new Date(endAt).toISOString()
+      });
+    }
+
+    return { closedSessions: closed };
   }
 
   localDateFor(iso) {

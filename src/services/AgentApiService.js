@@ -23,6 +23,7 @@ export class AgentApiService {
   }
   async getConfiguration() { return this.call('configuration'); }
   async getRuntimeSnapshot() { return this.call('runtime_snapshot'); }
+  async startup() { return this.call('startup'); }
   async heartbeat(status) { return this.call('heartbeat',{status}); }
   async getRegisteredDevices() { return this.call('registered_devices'); }
   async getUsageReport() { return this.call('usage_report'); }

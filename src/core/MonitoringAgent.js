@@ -6,13 +6,26 @@ import { askRouterPassword } from '../utils/consoleInput.js';
 
 export class MonitoringAgent {
   constructor({ config, api, identityStore, monitoringService }) {
-    this.config = config; this.api = api; this.identityStore = identityStore; this.db = monitoringService; this.router = null; this.heartbeat = new HeartbeatService(this.db, config.heartbeatIntervalMs); this.scheduler = new ScanScheduler(() => this.scanOnce(), config.scanIntervalMs); this.node = null; this.mapping = null; this.routerConfig = null; this.pool = null; this.lastConfigRefreshAt = 0; this.running = false;
+    this.config = config; this.api = api; this.identityStore = identityStore; this.db = monitoringService; this.router = null; this.heartbeat = new HeartbeatService(this.db, config.heartbeatIntervalMs); this.scheduler = new ScanScheduler(() => this.scanOnce(), config.scanIntervalMs); this.node = null; this.mapping = null; this.routerConfig = null; this.pool = null; this.lastConfigRefreshAt = 0; this.running = false; this.startupClaimed = false;
   }
   async initialize() {
     Logger.section('HOMEGUARD MONITORING AGENT');
     let identity = await this.api.loadIdentity();
     if (!identity?.credential) { const { askAgentCode } = await import('../utils/consoleInput.js'); const code = await askAgentCode(); const paired = await this.api.pair(code); identity = { credential: paired.credential, monitoringNodeId: paired.node.id }; Logger.success('Agent paired', { monitoringNodeId: paired.node.id }); }
     else { try { await this.api.authenticate(); Logger.success('Existing agent identity authenticated'); } catch (e) { if (e.permanent) { await this.identityStore.clear(); this.api.credential = null; const { askAgentCode } = await import('../utils/consoleInput.js'); const code = await askAgentCode(); await this.api.pair(code); } else throw e; } }
+    // Best-effort duplicate-process check. The backend compares the last
+    // heartbeat with the 5-minute threshold and records this startup.
+    const startup = await this.api.startup();
+    if (startup?.alreadyRunning) {
+      const error = new Error('This Monitoring Agent is already running on another device. Stop that instance or wait until its heartbeat becomes stale.');
+      error.code = 'AGENT_ALREADY_RUNNING';
+      throw error;
+    }
+    this.startupClaimed = true;
+
+    const recovery = await this.db.recoverAbandonedSessions(startup?.previousLastSeen || null);
+    Logger.info('Startup recovery completed', { abandonedSessionsClosed: recovery.closedSessions });
+
     await this.loadRuntimeConfiguration();
     this.lastConfigRefreshAt = Date.now();
     await this.initializeRouter();
@@ -152,5 +165,35 @@ export class MonitoringAgent {
       await this.initializeRouter();
     }
   }
-  async shutdown(signal = 'shutdown') { if (!this.running && !this.scheduler.running) return; this.running = false; this.scheduler.stop(); this.heartbeat.stop(); Logger.warn(`Received ${signal}; shutting down`); try { await this.router?.dispose(); } catch (e) { Logger.warn('Router dispose failed', { message: e.message }); } try { await this.db.heartbeat('OFFLINE'); } catch (e) { Logger.warn('Could not mark monitoring node offline', { message: e.message }); } Logger.success('Monitoring agent stopped'); }
+  async shutdown(signal = 'shutdown') {
+    if (!this.running && !this.scheduler.running && !this.startupClaimed) return;
+    this.running = false;
+    this.scheduler.stop();
+    this.heartbeat.stop();
+    Logger.warn(`Received ${signal}; shutting down`);
+
+    // Close only this node's open sessions. Do not change router SSID state
+    // during shutdown; quota policy remains responsible for that state.
+    try {
+      const response = await this.api.getOpenSessions();
+      const sessions = Array.isArray(response?.sessions) ? response.sessions : [];
+      const offTime = new Date().toISOString();
+      for (const session of sessions) {
+        try {
+          await this.api.closeSession(session.id, offTime);
+          Logger.info('Session closed during graceful shutdown', { sessionId: session.id, deviceId: session.device_id });
+        } catch (e) {
+          Logger.warn('Could not close session during shutdown', { sessionId: session.id, message: e.message });
+        }
+      }
+    } catch (e) {
+      Logger.warn('Could not retrieve open sessions during shutdown', { message: e.message });
+    }
+
+    try { await this.router?.dispose(); } catch (e) { Logger.warn('Router dispose failed', { message: e.message }); }
+    try { await this.db.heartbeat('OFFLINE'); } catch (e) { Logger.warn('Could not mark monitoring node offline', { message: e.message }); }
+    this.startupClaimed = false;
+    Logger.success('Monitoring agent stopped');
+  }
 }
+
